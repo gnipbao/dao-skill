@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import os
 import subprocess
 import sys
@@ -10,14 +11,21 @@ from pathlib import Path
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--package", type=Path,
+        help="inspect an installed or staged package using this checkout's validators",
+    )
+    package = parser.parse_args().package
     root = Path(__file__).resolve().parents[1]
+    target = str(package.expanduser().resolve()) if package else "."
     commands: list[tuple[str, list[str]]] = [
-        ("quality", [sys.executable, "scripts/quality_check.py", ".", "--profile", "dao"]),
-        ("evolution", [sys.executable, "scripts/evolution_check.py", "."]),
-        ("evaluation", [sys.executable, "scripts/evaluation_check.py", "."]),
-        ("behavior contracts", [sys.executable, "scripts/behavior_contract_check.py", "."]),
+        ("quality", [sys.executable, "scripts/quality_check.py", target, "--profile", "dao"]),
+        ("evolution", [sys.executable, "scripts/evolution_check.py", target]),
+        ("evaluation", [sys.executable, "scripts/evaluation_check.py", target]),
+        ("behavior contracts", [sys.executable, "scripts/behavior_contract_check.py", target]),
     ]
-    if (root / ".git").exists():
+    if not package and (root / ".git").exists():
         commands.extend(
             [
                 (
@@ -34,7 +42,7 @@ def main() -> int:
             0,
             (
                 "install receipt",
-                [sys.executable, "scripts/install.py", "--verify", "--target", "."],
+                [sys.executable, "scripts/install.py", "--verify", "--target", target],
             ),
         )
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}

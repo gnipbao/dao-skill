@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 from pathlib import Path
+from urllib.parse import unquote
 
-from validation_utils import strip_nonsemantic_markdown
+from validation_utils import scan_markdown, strip_nonsemantic_markdown
 
 
 REQUIRED_FRONTMATTER = {"name", "description"}
@@ -22,6 +24,32 @@ SELECTION_MARKER_RE = re.compile(
     re.IGNORECASE,
 )
 CATALOG_MIN_ITEMS = 8
+RESOURCE_DIRS = ("references", "scripts", "assets", "examples", "agents")
+RESOURCE_PREFIXES = tuple(folder + "/" for folder in RESOURCE_DIRS)
+RESOURCE_RE = re.compile(
+    r"(?<![\w./-])(?:\./)?((?:" + "|".join(RESOURCE_DIRS) + r")/[\w./%+-]+\.[\w+-]+)"
+)
+
+
+def scalar_text(value: str, key: str) -> str:
+    """Read the supported YAML string subset without interpreting tags or aliases."""
+    if value.startswith('"'):
+        try:
+            decoded, end = json.JSONDecoder().raw_decode(value)
+        except ValueError:
+            raise ValueError(f"Invalid quoted frontmatter string: {key}") from None
+        if not re.fullmatch(r"(?:\s+#.*)?", value[end:]):
+            raise ValueError(f"Unexpected text after quoted field: {key}")
+        return decoded
+    if value.startswith("'"):
+        match = re.fullmatch(r"'((?:[^']|'')*)'(?:\s+#.*)?", value)
+        if not match:
+            raise ValueError(f"Invalid quoted frontmatter string: {key}")
+        return match[1].replace("''", "'")
+    if (value.lower() in {"~", "null", "true", "false"} or value.startswith(("[", "{", "!", "&", "*"))
+            or re.search(r":(?:\s|$)", value)):
+        raise ValueError(f"Quote the frontmatter field as a string: {key}")
+    return value
 
 
 def parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
@@ -46,14 +74,14 @@ def parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
         data[key] = value
 
     for line in raw.splitlines():
-        if current_key and (line.startswith(" ") or line.startswith("\t")):
+        if current_key and (line.startswith(" ") or not line.strip()):
             block_lines.append(line.strip())
             continue
         if current_key:
             store(current_key, "\n".join(block_lines).strip())
             current_key = None
             block_lines = []
-        if not line.strip():
+        if not line.strip() or line.lstrip().startswith("#"):
             continue
         if ":" not in line:
             raise ValueError(f"Invalid frontmatter line: {line}")
@@ -62,23 +90,62 @@ def parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
         if not key:
             raise ValueError(f"Invalid frontmatter line: {line}")
         value = value.strip()
-        if value in {"|", ">"}:
+        if not value.startswith(('"', "'")):
+            value = re.split(r"(?:^|\s+)#", value, maxsplit=1)[0].rstrip()
+        if value in {"|", ">", "|-", ">-", "|+", ">+"}:
             if key in data:
                 raise ValueError(f"Duplicate frontmatter field: {key}")
             current_key = key
             block_lines = []
         else:
-            store(key, value.strip('"').strip("'"))
+            store(key, scalar_text(value, key))
     if current_key:
         store(current_key, "\n".join(block_lines).strip())
     return data, body
 
 
 def markdown_headings(body: str) -> set[str]:
-    return {
-        match.group(1).strip()
-        for match in re.finditer(r"^#{1,6}\s+(.+?)\s*$", body, flags=re.MULTILINE)
-    }
+    """Count a section only when it or one of its subsections contains prose."""
+    populated: set[str] = set()
+    stack: list[tuple[int, str]] = []
+    for line in body.splitlines():
+        match = re.match(r"^ {0,3}(#{1,6})[ \t]+(.+?)\s*$", line)
+        if match:
+            level = len(match[1])
+            while stack and stack[-1][0] >= level:
+                stack.pop()
+            stack.append((level, match[2].strip()))
+        elif re.search(r"\w", line):
+            populated.update(title for _, title in stack)
+    return populated
+
+
+def local_resources(body: str) -> set[str]:
+    """Find concrete package files in inline code/commands and Markdown links."""
+    paths = set()
+    for code in re.findall(r"`([^`\n]+)`", body):
+        rel = code.strip().removeprefix("./")
+        if (rel.startswith(RESOURCE_PREFIXES) and re.fullmatch(r"[\w./% +\-]+\.[\w+-]+", rel)):
+            paths.add(unquote(rel))
+        else:
+            paths.update(unquote(match) for match in RESOURCE_RE.findall(code))
+    for link in re.findall(r"\]\((<[^>]+>|[^\s)]+)", body):
+        rel = unquote(re.split(r"[?#]", link.strip("<>"), maxsplit=1)[0]).removeprefix("./")
+        if rel.startswith(RESOURCE_PREFIXES) and not rel.endswith("/"):
+            paths.add(rel)
+    return paths
+
+
+def resource_issues(root: Path, resources: set[str]) -> list[str]:
+    issues = []
+    for rel in sorted(resources):
+        path = root / rel
+        if (".." in Path(rel).parts or "\\" in rel or ":" in rel or "\0" in rel
+                or path.is_symlink() or not path.resolve().is_relative_to(root.resolve())):
+            issues.append(f"Unsafe local resource path: {rel}")
+        elif not path.is_file():
+            issues.append(f"Missing local resource: {rel}")
+    return issues
 
 
 def has_any_heading(headings: set[str], candidates: list[str]) -> bool:
@@ -93,12 +160,14 @@ def has_any_heading(headings: set[str], candidates: list[str]) -> bool:
 def check_skill(path: Path, profile: str = "generic") -> list[str]:
     issues: list[str] = []
     skill_md = path / "SKILL.md"
-    if not skill_md.exists():
+    if skill_md.is_symlink():
+        return ["SKILL.md must not be a symlink"]
+    if not skill_md.is_file():
         return ["Missing SKILL.md"]
 
     try:
         frontmatter, body = parse_frontmatter(skill_md.read_text(encoding="utf-8"))
-    except ValueError as exc:
+    except (OSError, ValueError) as exc:
         return [str(exc)]
 
     missing = REQUIRED_FRONTMATTER - set(frontmatter)
@@ -119,8 +188,8 @@ def check_skill(path: Path, profile: str = "generic") -> list[str]:
         issues.append("Skill name must be 64 characters or fewer")
 
     description = frontmatter.get("description", "").strip()
-    if len(description) < 80:
-        issues.append("Description should be specific enough to trigger the skill")
+    if not description:
+        issues.append("Skill description must not be empty")
     if len(description) > 1024:
         issues.append("Description must be 1024 characters or fewer")
     if "<" in description or ">" in description:
@@ -191,28 +260,40 @@ def check_skill(path: Path, profile: str = "generic") -> list[str]:
         ]
     for label, candidates in section_groups.items():
         if not has_any_heading(headings, candidates):
-            issues.append(f"Missing section group: {label}")
+            issues.append(f"Missing or empty section group: {label}")
 
+    resources = local_resources(semantic_body)
+    issues.extend(resource_issues(path, resources))
     references_dir = path / "references"
-    if references_dir.exists():
-        for ref in sorted(references_dir.rglob("*.md")):
-            marker = f"`{ref.relative_to(path).as_posix()}`"
-            if marker not in semantic_body:
-                issues.append(f"Reference not linked from SKILL.md: {ref.relative_to(path)}")
+    examples_dir = path / "examples"
+    for folder in (references_dir, examples_dir):
+        if folder.is_symlink():
+            issues.append(f"Unsafe local resource directory: {folder.name}")
+    references = [] if references_dir.is_symlink() else sorted(references_dir.rglob("*.md"))
+    for ref in references:
+        if ref.relative_to(path).as_posix() not in resources:
+            issues.append(f"Reference not linked from SKILL.md: {ref.relative_to(path)}")
 
     public_markdown = [
         path / "README.md",
         path / "CONTRIBUTING.md",
         path / "SECURITY.md",
         skill_md,
-        *sorted((path / "references").rglob("*.md")),
-        *sorted((path / "examples").glob("*.md")),
+        *references,
+        *([] if examples_dir.is_symlink() else sorted(examples_dir.glob("*.md"))),
     ]
     for markdown in public_markdown:
+        if markdown.is_symlink():
+            issues.append(f"Unsafe Markdown symlink: {markdown.relative_to(path)}")
+            continue
         if not markdown.is_file():
             continue
-        text = markdown.read_text(encoding="utf-8")
-        if text.count("```") % 2 != 0:
+        try:
+            text = markdown.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            issues.append(f"Unreadable UTF-8 Markdown: {markdown.relative_to(path)}")
+            continue
+        if not scan_markdown(text)[1]:
             issues.append(f"Unbalanced fenced code block in {markdown.relative_to(path)}")
 
     return issues
@@ -244,12 +325,19 @@ def catalog_selection_warning(body: str) -> str | None:
 
 
 def skill_warnings(path: Path) -> list[str]:
+    if (path / "SKILL.md").is_symlink():
+        return []
     try:
-        _, body = parse_frontmatter((path / "SKILL.md").read_text(encoding="utf-8"))
+        metadata, body = parse_frontmatter((path / "SKILL.md").read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, ValueError):
         return []
+    warnings = []
+    if 0 < len(metadata.get("description", "").strip()) < 80:
+        warnings.append("Short description. Check the intended trigger and a near miss before expanding it.")
     warning = catalog_selection_warning(body)
-    return [warning] if warning else []
+    if warning:
+        warnings.append(warning)
+    return warnings
 
 
 def dao_skill_ancestor(path: Path) -> Path | None:

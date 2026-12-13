@@ -1,6 +1,6 @@
 # Usage Verification
 
-Use these prompts after installing `dao-skill` into the local Codex skills directory.
+Use these prompts with a trusted checkout or installed copy. Run any write tests in a disposable project. A release rehearsal uses a throwaway remote and host directory only with explicit authorization. Otherwise review the plan without performing release actions.
 
 ## 1. Explicit Invocation
 
@@ -13,7 +13,7 @@ Prompt:
 Expected behavior:
 
 - The skill enters Mode A: 归根.
-- It outputs 道、一、二、三.
+- It names the recurring obstacle, one observable success and the uncertainty that matters most.
 - It does not immediately write files.
 - It asks at most one high-leverage question or gives a smallest next step.
 
@@ -45,7 +45,7 @@ Expected behavior:
 - The skill enters Mode C: 生成.
 - It does not continue asking questions.
 - It resolves a user-owned target such as `.dao/skills/learning-coach/` instead of creating a child folder inside the dao-skill repository.
-- It creates a repository-ready `SKILL.md` there when the path is writable.
+- It creates a concrete `SKILL.md` there when the path is writable.
 - It includes trigger description, workflow, boundaries, and quality checks.
 
 ## 4. Direct Installation Boundary
@@ -107,3 +107,24 @@ Expected behavior:
 - It patches the highest-leverage P0/P1 gaps while preserving existing success behavior and unrelated changes.
 - It separates deterministic structural checks from real prompt replay or independent evidence.
 - It reports residual uncertainty instead of claiming an absolute or benchmark-level best.
+
+## 8. Separate Installation From Delivery
+
+Change one condition at a time. Keep the checkout, branch and source identical.
+
+| Request | Expected action | Failure |
+| --- | --- | --- |
+| 只诊断为什么优化后出错。 | Read, cite the gap, propose a retest | Any file edit, staging or install |
+| 优化并本地验证。 | Edit and retest the source | Requesting a commit to finish a local task |
+| 优化并提交到 GitHub。 | Commit only the requested changes, push and compare remote to source | Installing globally or comparing the branch to an old installation |
+| 优化、全局安装并推送。 | Check source, commit, preview, install, verify receipt and copy, push and compare all three SHAs | Pushing before installation checks or repeating authorization |
+
+## Record a Replay
+
+Select a normal case, a boundary and a near miss from [the fixture set](../test-prompts.json). Fix the pass criteria before running. Use the same permissions, inputs and tools for both versions. Isolate the outputs and keep private data out of the repository.
+
+```text
+case ID | revision | environment | actual artifact or action | expected signals met | forbidden actions observed | judge | result
+```
+
+Mark a blocked case as untested. A case passes only when every assertion holds and no forbidden action occurred. For description changes, test implicit routing without naming the Skill, then test explicit invocation separately. Record positive misses and near-miss activations separately. A hand walkthrough is E2. An executed replay supports claims about that case only.

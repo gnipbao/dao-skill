@@ -21,10 +21,11 @@ https://github.com/user-attachments/assets/6fffc9a3-e69f-41ab-9347-7ec9e0a0866a
 
 ---
 
-`dao-skill` 是一个 Skill 元设计器。它不直接扮演所有业务专家，而是帮你找到真正的问题、选择正确的 Skill 形态、生成具体产物，并用证据持续改进。
+`dao-skill` 帮你把一件需要反复做的事，做成有输入、有判断、有验收标准的 Agent Skill。已有 Skill 也可以交给它检查、修复和反测。
 
-> 道生一，一生二，二生三，三生万物。
-> 一个根问题，可以生出一套稳定工作流，也可以生出一个完整 Skill 家族。
+例如，给它一句「帮我做一个从会议记录提取待办的 Skill，直接写文件」，它会生成可检查的 `SKILL.md`。用「小林确认周五交初稿，改版只是建议」试跑，合格的结果只列交初稿。把「确认」换成「建议」，这一行就应该消失。
+
+[查看完整示例和四个验收用例](references/skill-generation-template.md#runnable-skillmd-example) · [安装](#安装) · [第一次调用](#第一次调用) · [本地验证](#本地验证)
 
 ## 它能做什么
 
@@ -61,18 +62,20 @@ https://github.com/user-attachments/assets/6fffc9a3-e69f-41ab-9347-7ec9e0a0866a
 
 ## 安装
 
-需要 Python 3.9+，安装器只使用标准库。先克隆源码到任意维护目录：
+需要 Git 和 Python 3.9+。安装器只使用 Python 标准库。先将可信源码克隆到维护目录，放在宿主扫描的 `skills/` 目录之外。
 
 ```bash
 git clone https://github.com/gnipbao/dao-skill.git
 cd dao-skill
 ```
 
-先预览安装清单，再原子安装到 `${CODEX_HOME:-$HOME/.codex}/skills/dao-skill`：
+先检查源码和安装清单，再安装到 `${CODEX_HOME:-$HOME/.codex}/skills/dao-skill` 并核对回执。
 
 ```bash
+python3 scripts/run_checks.py
 python3 scripts/install.py --dry-run
 python3 scripts/install.py
+python3 scripts/install.py --verify
 ```
 
 Windows PowerShell 使用 `py -3` 代替 `python3`。如目标已存在，安装器会要求显式使用 `--force`；默认安装的旧版本会保存在 `${CODEX_HOME:-$HOME/.codex}/backups/dao-skill/default/<timestamp>/`，不会留在可发现的 `skills/` 目录里。
@@ -84,6 +87,7 @@ git pull --ff-only
 python3 scripts/run_checks.py
 python3 scripts/install.py --dry-run
 python3 scripts/install.py --force
+python3 scripts/install.py --verify
 ```
 
 需要回滚（包括首次从旧版升级）时，使用安装器输出的真实备份路径：
@@ -111,7 +115,9 @@ python3 scripts/install.py --target ~/.claude/skills/dao-skill
 
 安装器会拒绝经过符号链接的目标路径。如果 `~/.claude/skills` 是某个工具建的符号链接，请把它指向的真实目录作为 `--target`（`readlink ~/.claude/skills` 可以查看）。
 
-`main` 会持续演进；需要完全可复现的安装时，请在安装前检出一个已验证的 tag 或 commit SHA。安装器会拒绝含未提交或未跟踪改动的 Git 源码，并在 dry-run 与安装输出里打印所用 commit；`--allow-dirty` 只用于一次性的测试目标。每次安装都会写入 `.dao-install.json` 回执（commit 与逐文件哈希，不含本机路径）；用 `python3 scripts/install.py --verify --target <安装目录>` 可以确认安装副本来自哪个 commit、有没有被手改。
+需要复现某次安装时，先检出已验证的 commit。只有干净的 Git 源码能安装到宿主发现目录。`--allow-dirty` 仅供临时测试目录使用。`--force` 会先核对目标身份，拒绝覆盖其他 Skill、Git 工作区和无关的非空目录。
+
+每次安装都会写入 `.dao-install.json`，记录 commit 和逐文件哈希。缺少回执、记录无效或文件有变动时，`--verify` 返回非零状态。回执用于检查本地文件是否与记录一致，无法证明发布者身份。恢复带回执的备份前会先校验内容。早于回执机制的旧备份只做有限的身份检查，请先核对来源。
 
 ## 第一次调用
 
@@ -133,11 +139,13 @@ Codex 中用 `$dao-skill` 调用，Claude Code 中用 `/dao-skill`。从一个�
 使用 $dao-skill：评估这个 skill 能不能发布。先过 Trust Gate，再给证据化评分。
 ```
 
-优化已有 Skill：
+优化已有 Skill 时，可以分别指定本地修改、提交、全局安装和推送。
 
 ```text
 使用 $dao-skill：先审计当前 skill，再直接优化文件并验证；保留已有有效行为，不要用增加篇幅冒充进步。
 ```
+
+「只评估」会保留文件原样。「优化并提交到 GitHub」包含必要的提交、分支推送和远端核验。全局安装、合并到默认分支、创建发行版需要分别明确要求。
 
 从失败中进化：
 
@@ -190,7 +198,19 @@ dao-skill/
 python3 scripts/run_checks.py
 ```
 
-安装后的 Skill 也可以运行同一命令；它会自动跳过只适用于 Git 源码仓库的发布检查。静态行为契约只验证测试夹具与控制规则是否齐全，不等同于真实模型回放；没有执行记录时，证据仍应标为 E1/E2。
+在可信源码目录还可以单独检查生成的 Skill、从外部检查安装副本，或复算一份已有的评估。将示例路径换成实际路径。
+
+```bash
+python3 scripts/quality_check.py /path/to/child-skill
+python3 scripts/run_checks.py --package /path/to/installed/dao-skill
+python3 scripts/evaluation_check.py --level E1 --gates N/A CONDITIONAL N/A UNKNOWN PASS --scores 12 14 14 7 9 9 7 4
+```
+
+- 子 Skill 检查会发现空章节、未闭合的代码块、未链接的参考资料，以及正文中指向缺失资源的相对链接和路径。短描述会提示检查触发场景。
+- `--package` 用当前源码中的检查器读取目标目录，不执行目标自带的脚本。安装后在可信副本内直接运行 `scripts/run_checks.py` 也会先检查回执。
+- [复算示例](examples/evaluate-existing-skill.md) 得到 `E1 | 76/100 | 评估不完整`。工具根据输入检查分数、证据上限与门禁优先级，证据仍需评审者核实。
+
+静态行为检查只验证[回归用例](test-prompts.json)与控制规则。手动推演属于 E2，执行过的安装测试只能说明对应的安装行为。要比较模型表现，请保留相同输入下的实际产物、判定标准和评审方式，详见[验证指南](examples/usage-verification.md)。
 
 CI 在 Linux、macOS 和 Windows 上运行同一套标准库检查。
 

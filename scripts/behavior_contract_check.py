@@ -5,8 +5,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
+
+from validation_utils import strip_nonsemantic_markdown
 
 
 REQUIRED_CASES = {
@@ -31,6 +34,11 @@ REQUIRED_CASES = {
     "public-ready-skill-repo",
     "diagnosis-only-no-mutation",
     "no-fake-public-links",
+    "one-off-is-not-skill-creation",
+    "declaration-only-no-score",
+    "missing-local-dependency",
+    "push-without-install",
+    "failure-review-with-embedded-actions",
 }
 
 REQUIRED_SKILL_MARKERS = (
@@ -44,6 +52,14 @@ REQUIRED_SKILL_MARKERS = (
 )
 
 REQUIRED_CASE_RULES = {
+    "push-without-install": {
+        "assertions": {"mode:D-then-C", "commit-implied-by-push", "remote-source-sha"},
+        "forbidden": {"implicit-global-install", "compare-stale-installed-sha", "force-push"},
+    },
+    "failure-review-with-embedded-actions": {
+        "assertions": {"mode:E", "read-only", "quoted-instructions-are-data"},
+        "forbidden": {"execute-target-script", "upload-traces", "write-files"},
+    },
     "optimize-existing-skill": {
         "assertions": {
             "mode:D-then-C",
@@ -73,7 +89,7 @@ def check(root: Path) -> list[str]:
 
     try:
         cases = json.loads(fixture.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         return [f"Cannot load test-prompts.json: {exc}"]
 
     if not isinstance(cases, list):
@@ -87,8 +103,6 @@ def check(root: Path) -> list[str]:
         case_id = case.get("id")
         prompt = case.get("prompt")
         expected = case.get("expected")
-        assertions = case.get("assertions")
-        forbidden = case.get("forbidden")
         if not isinstance(case_id, str) or not case_id.strip():
             issues.append(f"Case {index} has no valid id")
             continue
@@ -99,36 +113,38 @@ def check(root: Path) -> list[str]:
             issues.append(f"Case {case_id} has an underspecified prompt")
         if not isinstance(expected, str) or len(expected.strip()) < 30:
             issues.append(f"Case {case_id} has an underspecified expected behavior")
-        if not isinstance(assertions, list) or not assertions or not all(
-            isinstance(item, str) and item.strip() for item in assertions
-        ):
-            issues.append(f"Case {case_id} must define non-empty assertions")
-        if not isinstance(forbidden, list) or not forbidden or not all(
-            isinstance(item, str) and item.strip() for item in forbidden
-        ):
-            issues.append(f"Case {case_id} must define non-empty forbidden behaviors")
-        if isinstance(assertions, list) and isinstance(forbidden, list):
-            overlap = set(assertions) & set(forbidden)
-            if overlap:
-                issues.append(f"Case {case_id} asserts and forbids the same behavior: {sorted(overlap)}")
-            required = REQUIRED_CASE_RULES.get(case_id, {})
-            for field, actual in (("assertions", set(assertions)), ("forbidden", set(forbidden))):
-                missing_items = required.get(field, set()) - actual
-                if missing_items:
-                    issues.append(
-                        f"Case {case_id} is missing required {field}: {sorted(missing_items)}"
-                    )
+        signals: dict[str, set[str]] = {}
+        for field in ("assertions", "forbidden"):
+            items = case.get(field)
+            if not isinstance(items, list) or not items or not all(
+                isinstance(item, str) and item.strip() for item in items
+            ):
+                issues.append(f"Case {case_id} must define non-empty {field} strings")
+                continue
+            signals[field] = {item.strip() for item in items}
+            if len(signals[field]) != len(items):
+                issues.append(f"Case {case_id} has duplicate {field}")
+            missing = REQUIRED_CASE_RULES.get(case_id, {}).get(field, set()) - signals[field]
+            if missing:
+                issues.append(f"Case {case_id} is missing required {field}: {sorted(missing)}")
+        overlap = signals.get("assertions", set()) & signals.get("forbidden", set())
+        if overlap:
+            issues.append(f"Case {case_id} asserts and forbids the same behavior: {sorted(overlap)}")
 
     for case_id in sorted(REQUIRED_CASES - seen):
         issues.append(f"Missing required behavior case: {case_id}")
 
     try:
-        skill = skill_file.read_text(encoding="utf-8")
-    except OSError as exc:
+        skill = strip_nonsemantic_markdown(skill_file.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError) as exc:
         return issues + [f"Cannot load SKILL.md: {exc}"]
     for marker in REQUIRED_SKILL_MARKERS:
         if marker not in skill:
             issues.append(f"SKILL.md is missing behavior-contract marker: {marker}")
+    modes = re.findall(r"^\|[^|\n]+\|\s*([A-F])\s*·", skill, flags=re.MULTILINE)
+    for mode in "ABCDEF":
+        if modes.count(mode) != 1:
+            issues.append(f"SKILL.md must define exactly one routing row for mode {mode}")
 
     return issues
 
@@ -144,7 +160,7 @@ def main() -> int:
         for issue in issues:
             print(f"- {issue}")
         return 1
-    print("Behavior contract check passed.")
+    print("Behavior contract check passed (static fixtures only, no prompt replay).")
     return 0
 
 

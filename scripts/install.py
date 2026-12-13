@@ -8,12 +8,15 @@ import errno
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+
+from quality_check import parse_frontmatter
 
 
 RECEIPT_NAME = ".dao-install.json"
@@ -71,7 +74,7 @@ REQUIRED_INSTALLED_FILES = (
 
 
 def default_target() -> Path:
-    codex_home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
+    codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     return codex_home.expanduser() / "skills" / "dao-skill"
 
 
@@ -82,19 +85,54 @@ def host_skill_roots() -> set[Path]:
     return {root.expanduser().resolve() for root in roots}
 
 
+def is_link(path: Path) -> bool:
+    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+
+
+def real_path(path: Path) -> Path:
+    """Reject redirection, including dangling links, before resolving a write path."""
+    expanded = path.expanduser().absolute()
+    for candidate in reversed((expanded, *expanded.parents)):
+        if not is_link(candidate):
+            continue
+        if sys.platform == "darwin" and str(candidate) in {"/var", "/tmp", "/etc"}:
+            if candidate.resolve() == Path("/private") / candidate.name:
+                continue
+        raise ValueError(f"Path traverses a symlink or junction: {candidate}")
+    return expanded.resolve()
+
+
+def require_dao_package(path: Path) -> None:
+    if not path.is_dir() or (path / ".git").exists():
+        raise ValueError(f"Expected a dao-skill installation, not a file or Git checkout: {path}")
+    skill = path / "SKILL.md"
+    if is_link(skill) or not skill.is_file():
+        raise ValueError(f"Missing regular dao-skill SKILL.md in {path}")
+    metadata, _ = parse_frontmatter(skill.read_text(encoding="utf-8"))
+    if metadata.get("name") != "dao-skill":
+        raise ValueError(f"Refusing to replace or restore a different Skill as dao-skill: {path}")
+
+
 def payload_files(source: Path) -> list[Path]:
     files: set[Path] = set()
     for rel in TOP_LEVEL_FILES:
         candidate = source / rel
+        if is_link(candidate):
+            raise ValueError(f"Refusing to install symlink: {rel}")
         if candidate.is_file():
             files.add(candidate)
     for pattern in PAYLOAD_GLOBS:
-        files.update(path for path in source.glob(pattern) if path.is_file())
+        folder = source / Path(pattern).parent
+        if is_link(folder):
+            raise ValueError(f"Refusing to install symlink: {folder.name}")
+        files.update(source.glob(pattern))
 
     relative: list[Path] = []
     for path in sorted(files):
-        if path.is_symlink():
+        if is_link(path):
             raise ValueError(f"Refusing to install symlink: {path.relative_to(source)}")
+        if not path.is_file():
+            raise ValueError(f"Expected a regular file: {path.relative_to(source)}")
         relative.append(path.relative_to(source))
 
     missing = [rel for rel in REQUIRED_INSTALLED_FILES if Path(rel) not in relative]
@@ -168,43 +206,70 @@ def write_receipt(
     )
 
 
+def valid_receipt_entry(rel: str, digest: object) -> bool:
+    """Accept only canonical, relative entries in the curated payload."""
+    if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+        return False
+    if any(char in rel for char in ("\\", ":", "\0")):
+        return False
+    path = Path(rel)
+    if path.is_absolute() or ".." in path.parts or path.as_posix() != rel:
+        return False
+    if rel in TOP_LEVEL_FILES:
+        return True
+    return len(path.parts) == 2 and any(path.match(pattern) for pattern in PAYLOAD_GLOBS)
+
+
 def verify_receipt(root: Path) -> tuple[str, list[str]]:
     """Compare an installed copy with its receipt; return (summary, drift issues)."""
     receipt_path = root / RECEIPT_NAME
-    if not receipt_path.is_file():
+    if is_link(receipt_path) or not receipt_path.is_file():
         return (
-            f"Warning: no {RECEIPT_NAME}; this installation predates receipts or was copied by hand, "
-            "so its source revision is unknown. Reinstall with scripts/install.py to make it traceable.",
-            [],
+            "Installed source revision: unknown",
+            [f"Missing regular {RECEIPT_NAME}. Legacy installations cannot be verified."],
         )
     try:
         receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
         files = receipt["files"]
         commit = receipt["source_commit"]
-        dirty_count = int(receipt["uncommitted_changes"])
-        if receipt.get("schema") != RECEIPT_SCHEMA or not isinstance(files, dict):
+        dirty_count = receipt["uncommitted_changes"]
+        if (
+            type(receipt["schema"]) is not int or receipt["schema"] != RECEIPT_SCHEMA
+            or receipt["package"] != "dao-skill" or not isinstance(files, dict)
+        ):
             raise ValueError("unsupported receipt schema")
+        if commit is not None and not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit):
+            raise ValueError("invalid source commit")
+        if type(dirty_count) is not int or dirty_count < 0:
+            raise ValueError("invalid uncommitted change count")
     except (OSError, ValueError, KeyError, TypeError) as exc:
         return "", [f"{RECEIPT_NAME} is unreadable: {exc}"]
 
-    issues: list[str] = []
+    issues = [f"Receipt omits required file: {rel}" for rel in REQUIRED_INSTALLED_FILES if rel not in files]
     for rel, digest in sorted(files.items()):
-        parts = Path(rel).parts
-        if not isinstance(digest, str) or Path(rel).is_absolute() or ".." in parts or not parts:
+        if not valid_receipt_entry(rel, digest):
             issues.append(f"{RECEIPT_NAME} lists an unsafe entry: {rel}")
             continue
         path = root / rel
-        if path.is_symlink() or not path.is_file():
+        if is_link(path.parent) or is_link(path) or not path.is_file():
             issues.append(f"Installed file is missing: {rel}")
         elif file_digest(path) != digest:
             issues.append(f"Installed file differs from the recorded source: {rel}")
     for path in sorted(root.rglob("*")):
         relative = path.relative_to(root)
         rel = relative.as_posix()
-        if rel == RECEIPT_NAME or "__pycache__" in relative.parts or path.name in UNTRACKED_INSTALL_NOISE:
+        if is_link(path):
+            issues.append(f"Unexpected link in installation: {rel}")
             continue
-        if path.is_symlink() or (path.is_file() and rel not in files):
+        if (
+            rel == RECEIPT_NAME or path.name in UNTRACKED_INSTALL_NOISE
+            or (path.parent.name == "__pycache__" and path.suffix == ".pyc")
+        ):
+            continue
+        if not path.is_dir() and rel not in files:
             issues.append(f"File was not placed by scripts/install.py: {rel}")
+    if issues:
+        return "Installed source revision: unverified", issues
     summary = f"Installed source revision: {describe_revision(commit, dirty_count)}"
     if commit is None or dirty_count:
         summary += (
@@ -215,51 +280,45 @@ def verify_receipt(root: Path) -> tuple[str, list[str]]:
 
 
 def validate_staging(staging: Path) -> None:
-    checker = staging / "scripts" / "run_checks.py"
+    # Use the current toolchain. A payload must not get to grade itself.
+    checker = Path(__file__).resolve().with_name("run_checks.py")
     result = subprocess.run(
-        [sys.executable, str(checker), str(staging)],
+        [sys.executable, str(checker), "--package", str(staging)],
         check=False,
         capture_output=True,
         text=True,
         env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
     )
     if result.returncode != 0:
-        detail = result.stdout.strip() or result.stderr.strip()
+        detail = (result.stdout + result.stderr).strip()
         raise RuntimeError(f"Staged package validation failed: {detail}")
 
 
 def reject_unsafe_target(source: Path, raw_target: Path) -> Path:
-    expanded = raw_target.expanduser().absolute()
-    macos_aliases = {
-        Path("/var"): Path("/private/var"),
-        Path("/tmp"): Path("/private/tmp"),
-        Path("/etc"): Path("/private/etc"),
-    }
-    for candidate in (expanded, *expanded.parents):
-        if not candidate.exists() or not candidate.is_symlink():
-            continue
-        if candidate in macos_aliases and candidate.resolve() == macos_aliases[candidate]:
-            continue
-        raise ValueError(f"Install target traverses a symlink: {candidate}")
-
-    target = expanded.resolve()
+    target = real_path(raw_target)
     if target == source or source in target.parents or target in source.parents:
         raise ValueError("Install target must be separate from and outside the dao-skill source repository")
+    if any(target == root or target in root.parents for root in host_skill_roots()):
+        raise ValueError("Install into a Skill directory, never the discovery root or its parent")
+    if target.exists() and (not target.is_dir() or any(target.iterdir())):
+        require_dao_package(target)
+        if any(is_link(path) for path in target.rglob("*")):
+            raise ValueError("Existing installation contains symlinks and cannot be backed up safely")
     return target
 
 
 def state_root_for(target: Path, explicit: Path | None = None) -> Path:
     if explicit is not None:
-        state_root = explicit.expanduser().resolve()
+        state_root = real_path(explicit)
+    elif target == default_target().resolve():
+        state_root = target.parent.parent
     else:
-        codex_home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).expanduser().resolve()
-        if target == default_target().expanduser().resolve():
-            state_root = codex_home
-        else:
-            state_root = target.parent.parent / ".dao-skill-state"
+        state_root = real_path(target.parent.parent / ".dao-skill-state")
 
-    if state_root == target.parent or target.parent in state_root.parents:
-        raise ValueError("Installer state directory must be outside the Skill discovery root")
+    for directory in (staging_root_for(state_root), backup_root_for(target, state_root)):
+        real_path(directory)
+        if any(root == directory or root in directory.parents for root in host_skill_roots() | {target.parent}):
+            raise ValueError("Installer state directory must be outside every Skill discovery root")
     return state_root
 
 
@@ -281,7 +340,7 @@ def next_backup_path(target: Path, state_root: Path) -> Path:
     backup_root.mkdir(parents=True, exist_ok=True)
     backup = backup_root / stamp
     counter = 1
-    while backup.exists():
+    while backup.exists() or is_link(backup):
         backup = backup_root / f"{stamp}-{counter}"
         counter += 1
     return backup
@@ -289,39 +348,62 @@ def next_backup_path(target: Path, state_root: Path) -> Path:
 
 def move_directory(source: Path, destination: Path) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
+    if is_link(destination) or destination.exists():
+        raise FileExistsError(f"Refusing to overwrite a directory during activation: {destination}")
     try:
         source.rename(destination)
     except OSError as exc:
         if exc.errno != errno.EXDEV:
             raise
-        shutil.copytree(source, destination)
-        shutil.rmtree(source)
+        # Cross-device copies must never expose an incomplete directory to the host.
+        # A failed copy leaves the source intact. Both scratch areas stay out of skills/.
+        with tempfile.TemporaryDirectory(dir=destination.parent.parent) as dst_tmp, \
+                tempfile.TemporaryDirectory(dir=source.parent.parent) as src_tmp:
+            staged = Path(dst_tmp) / "transfer"
+            shutil.copytree(source, staged, symlinks=True)
+            staged.rename(destination)
+            try:
+                source.rename(Path(src_tmp) / "original")
+            except BaseException:
+                if source.exists():
+                    destination.rename(staged)
+                raise
 
 
-def validate_restored_installation(target: Path) -> None:
-    if not (target / "SKILL.md").is_file():
-        raise RuntimeError("Backup does not contain SKILL.md")
-    if (target / "scripts" / "run_checks.py").is_file():
-        command = [sys.executable, str(target / "scripts" / "run_checks.py")]
-    elif (target / "scripts" / "quality_check.py").is_file():
-        command = [
-            sys.executable,
-            str(target / "scripts" / "quality_check.py"),
-            str(target),
-        ]
-    else:
-        raise RuntimeError("Backup has no runnable validation script")
-    result = subprocess.run(
-        command,
-        cwd=target,
-        check=False,
-        capture_output=True,
-        text=True,
-        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
-    )
-    if result.returncode != 0:
-        detail = result.stdout.strip() or result.stderr.strip()
-        raise RuntimeError(f"Restored installation validation failed: {detail}")
+def validate_backup(backup: Path, *, warn_legacy: bool = True) -> None:
+    """Check identity and recorded bytes without running code from a backup."""
+    require_dao_package(backup)
+    if any(is_link(path) for path in backup.rglob("*")):
+        raise ValueError("Backup contains symlinks and cannot be restored safely")
+    if (backup / RECEIPT_NAME).exists():
+        _, issues = verify_receipt(backup)
+        if issues:
+            raise ValueError("Backup receipt check failed: " + ", ".join(issues))
+    elif warn_legacy:
+        print(
+            "Warning: legacy backup without a receipt. Only package identity was checked.",
+            file=sys.stderr,
+        )
+
+
+def activate(incoming: Path, target: Path, state_root: Path) -> Path | None:
+    """Return the displaced copy, undoing both moves on errors and Ctrl+C."""
+    previous = next_backup_path(target, state_root) if target.exists() else None
+    had_receipt = (incoming / RECEIPT_NAME).is_file()
+    try:
+        if previous is not None:
+            move_directory(target, previous)
+        move_directory(incoming, target)
+        if had_receipt and not (target / RECEIPT_NAME).is_file():
+            raise ValueError("Activation lost the installation receipt")
+        validate_backup(target, warn_legacy=False)
+    except BaseException:
+        if target.exists() and not incoming.exists():
+            move_directory(target, incoming)
+        if previous is not None and previous.exists() and not target.exists():
+            move_directory(previous, target)
+        raise
+    return previous
 
 
 def restore_backup(
@@ -338,36 +420,15 @@ def restore_backup(
         raise ValueError("Installer state directory must not be inside the source repository")
     if state_root == target or target in state_root.parents:
         raise ValueError("Installer state directory must not be inside the installation target")
-    backup = backup.expanduser().absolute()
-
-    if not backup.is_dir() or backup.is_symlink():
-        raise ValueError(f"Backup must be a real directory: {backup}")
-    if any(path.is_symlink() for path in backup.rglob("*")):
-        raise ValueError("Backup contains symlinks and cannot be restored safely")
-    backup = backup.resolve()
+    backup = real_path(backup)
+    if backup == source_repo or backup in source_repo.parents or source_repo in backup.parents:
+        raise ValueError("A backup must be separate from the source repository")
+    if backup == state_root or backup in state_root.parents:
+        raise ValueError("Installer state must not be inside the backup")
     if backup == target or backup in target.parents or target in backup.parents:
         raise ValueError("Backup and install target must be separate directories")
-    if not (backup / "SKILL.md").is_file():
-        raise ValueError("Backup does not contain SKILL.md")
-    if dry_run:
-        return None
-
-    current_backup: Path | None = None
-    original_backup_path = backup
-    if target.exists():
-        current_backup = next_backup_path(target, state_root)
-        move_directory(target, current_backup)
-
-    try:
-        move_directory(backup, target)
-        validate_restored_installation(target)
-    except Exception:
-        if target.exists() and not original_backup_path.exists():
-            move_directory(target, original_backup_path)
-        if current_backup is not None and current_backup.exists() and not target.exists():
-            move_directory(current_backup, target)
-        raise
-    return current_backup
+    validate_backup(backup)
+    return None if dry_run else activate(backup, target, state_root)
 
 
 def install_payload(
@@ -393,13 +454,17 @@ def install_payload(
     if target.exists() and not force:
         raise FileExistsError(f"Target already exists: {target}. Re-run with --force to replace it safely.")
     commit, dirty = revision if revision is not None else source_revision(source)
+    if any(root == target or root in target.parents for root in host_skill_roots()):
+        if dirty or not commit:
+            raise RuntimeError(
+                "A host Skill discovery directory requires a clean Git source. "
+                "--allow-dirty is only for disposable test targets."
+            )
 
     target.parent.mkdir(parents=True, exist_ok=True)
     staging_root = staging_root_for(state_root)
     staging_root.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix="install-", dir=staging_root))
-    backup: Path | None = None
-
     try:
         for rel in files:
             destination = staging / rel
@@ -407,18 +472,10 @@ def install_payload(
             shutil.copy2(source / rel, destination)
         write_receipt(staging, source, files, commit, len(dirty))
 
+        require_dao_package(staging)
         validate_staging(staging)
 
-        if target.exists():
-            backup = next_backup_path(target, state_root)
-            move_directory(target, backup)
-
-        try:
-            move_directory(staging, target)
-        except Exception:
-            if backup is not None and backup.exists() and not target.exists():
-                move_directory(backup, target)
-            raise
+        backup = activate(staging, target, state_root)
     finally:
         if staging.exists():
             shutil.rmtree(staging)
@@ -473,11 +530,13 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.verify:
-        target = args.target.expanduser().resolve()
-        if not (target / "SKILL.md").is_file():
-            print(f"Verify failed: no installed dao-skill at {target}", file=sys.stderr)
+        try:
+            target = real_path(args.target)
+            require_dao_package(target)
+            summary, issues = verify_receipt(target)
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f"Verify failed: {exc}", file=sys.stderr)
             return 1
-        summary, issues = verify_receipt(target)
         if summary:
             print(summary)
         if issues:
@@ -485,10 +544,7 @@ def main() -> int:
             for issue in issues:
                 print(f"- {issue}", file=sys.stderr)
             return 1
-        if (target / RECEIPT_NAME).is_file():
-            print("Install receipt check passed.")
-        else:
-            print("Install receipt check skipped: legacy installation without a receipt.")
+        print("Install receipt check passed.")
         return 0
 
     try:
@@ -518,14 +574,6 @@ def main() -> int:
                 "(or pass --allow-dirty for a disposable test target):\n"
                 + "\n".join(f"  {entry}" for entry in dirty[:10])
             )
-        discovery_root = args.target.expanduser().resolve().parent
-        if dirty and not args.dry_run and discovery_root in host_skill_roots():
-            raise RuntimeError(
-                f"--allow-dirty is for disposable test targets; {discovery_root} is a host Skill "
-                "discovery directory, where an uncommitted source would load as an untraceable "
-                f"Skill. Commit the {len(dirty)} change(s) first."
-            )
-
         files, backup = install_payload(
             args.source,
             args.target,

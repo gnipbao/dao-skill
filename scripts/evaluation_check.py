@@ -21,6 +21,50 @@ EXPECTED_WEIGHTS = {
     "证据与验证闭环": 10,
     "可进化性": 5,
 }
+LEVELS = ("E0", "E1", "E2", "E3", "E4")
+GATES = ("PASS", "CONDITIONAL", "FAIL", "UNKNOWN", "N/A")
+
+
+def score_review(
+    level: str,
+    gates: list[str],
+    scores: list[int],
+    *,
+    high_risk: bool = False,
+    human_reviewed: bool = False,
+) -> tuple[int | None, str]:
+    """Apply the rubric to supplied judgments. The reviewer owns the evidence."""
+    if level not in LEVELS or len(gates) != 5 or any(gate not in GATES for gate in gates):
+        raise ValueError("Supply an evidence level and all five Trust ratings")
+    if level == "E0":
+        if scores:
+            raise ValueError("E0 is declaration only. Omit numeric scores")
+        return None, "拒绝（Trust FAIL）" if "FAIL" in gates else "仅定位"
+    if len(scores) != len(EXPECTED_WEIGHTS):
+        raise ValueError("Supply all eight scores in rubric order")
+    for (name, maximum), score in zip(EXPECTED_WEIGHTS.items(), scores):
+        if level == "E1" and name in {"流程可靠性", "结果有效性"}:
+            maximum = 15
+        if type(score) is not int or not 0 <= score <= maximum:
+            raise ValueError(f"{level} {name} must be an integer from 0 to {maximum}")
+
+    total = sum(scores)
+    if "FAIL" in gates:
+        return total, "拒绝（Trust FAIL）"
+    if "UNKNOWN" in gates or all(gate == "N/A" for gate in gates):
+        return total, "评估不完整"
+    if level == "E1":
+        return total, "结构估分"
+    if total < 70:
+        return total, "不可发布"
+    if total < 85:
+        return total, "MVP（限定环境）"
+    if level == "E2" or (high_risk and level != "E4" and not human_reviewed):
+        return total, "可发布候选"
+    if total >= 95 and "CONDITIONAL" not in gates:
+        return total, "标杆候选"
+    return total, "已验证可发布"
+
 
 REQUIRED_RUBRIC_MARKERS = [
     "## 0. Evaluation Mode And Evidence Level",
@@ -100,7 +144,30 @@ def main() -> int:
         description="Check dao-skill evaluation weights, gates, and evidence rules."
     )
     parser.add_argument("path", nargs="?", default=".", help="Path to dao-skill folder")
+    parser.add_argument("--level", choices=LEVELS, help="calculate a constrained verdict from a review")
+    parser.add_argument(
+        "--gates", choices=GATES, nargs=5, metavar="RATING",
+        help="permission, data, input, provenance, environment. Ratings: " + ", ".join(GATES),
+    )
+    parser.add_argument(
+        "--scores", type=int, nargs=8, metavar="N",
+        help="eight scores in rubric order (max 15 20 20 10 10 10 10 5), omitted for E0",
+    )
+    parser.add_argument("--high-risk", action="store_true", help="require E4 or human review above candidate")
+    parser.add_argument("--human-reviewed", action="store_true", help="explicit human checkpoint completed")
     args = parser.parse_args()
+
+    if args.level or args.gates or args.scores or args.high_risk or args.human_reviewed:
+        try:
+            total, verdict = score_review(
+                args.level, args.gates or [], args.scores or [],
+                high_risk=args.high_risk, human_reviewed=args.human_reviewed,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+        display = f"{total}/100" if total is not None else "unscored"
+        print(f"{args.level} | {display} | {verdict}")
+        return 0
 
     root = Path(args.path).resolve()
     issues = check(root)

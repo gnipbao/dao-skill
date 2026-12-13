@@ -21,12 +21,12 @@ Resolve `<project>` in this order: an explicit user path; the nearest ancestor o
 
 If `<project>` resolves to the dao-skill source repository or an installed dao-skill, it is the engine, not a user project. This is the normal case for a maintainer working from the dao-skill checkout; skip rule 2 below.
 
-Resolve the destination before creating files. Use the first applicable rule:
+Resolve a draft destination before creating files. Installation is a separate requested action. An explicit global destination counts as an installation request.
 
-1. **Explicit user path**: use a writable path supplied by the user. Honor a path inside the dao-skill source only as unpublished local workspace and say so before writing; the allowlist `.gitignore` keeps it out of Git. Refuse a path inside an installed dao-skill, because the next install replaces it.
+1. **Explicit user path**: use a writable path supplied by the user. For a child inside the dao-skill source, confirm that the path is ignored and outside the public payload before calling it unpublished local workspace. State this before writing. Refuse a path inside an installed dao-skill, because the next install replaces it.
 2. **Project-local draft**: use `<project>/.dao/skills/<skill-name>/` when the user wants the artifact in the current project.
-3. **Maintainer workspace**: when rule 2 was skipped, use `$DAO_SKILL_HOME/skills/<skill-name>/` if set; otherwise propose `<parent-of-source>/<skill-name>/`, a sibling of the source repository, and state it before the first write.
-4. **Installed user skill**: use the active host's user skill directory only when the user asks to install or make the skill globally discoverable: `${CODEX_HOME:-$HOME/.codex}/skills/<skill-name>/` for Codex, `$HOME/.claude/skills/<skill-name>/` for Claude Code. Ask when the host is unknown.
+3. **Maintainer workspace**: when rule 2 was skipped, use `$DAO_SKILL_HOME/skills/<skill-name>/` if set. Otherwise use a sibling of the verified source outside every host discovery directory. State the path before the first write. Never derive it from the installed engine's parent. With only an installation and no safe workspace, request a project path.
+4. **Installed user skill**: after validating the draft, install only when the user requested global discovery. Use `${CODEX_HOME:-$HOME/.codex}/skills/<skill-name>/` for Codex or `$HOME/.claude/skills/<skill-name>/` for Claude Code. Ask when the host is unknown. The dao-skill installer packages only the engine. Use the child's own reviewed installation method.
 5. **No writable destination**: do not pretend files were created. Return the proposed tree and the exact path or permission needed.
 
 Never choose the `dao-skill` source or installation directory as the implicit parent of a child skill. The source `examples/` directory holds flat `*.md` behavior examples, never child Skill folders.
@@ -35,17 +35,23 @@ Canonicalize source and target paths before writing. Reject a target that is a s
 
 ## Dao-Skill Self Update
 
-Use this fixed sequence when maintaining dao-skill itself:
+1. Resolve `ENGINE_ROOT` from the active `SKILL.md`. Separately verify `SOURCE_ROOT` from the explicit checkout or Git top level, root frontmatter, scripts and remote. If absent, request the checkout path. Never edit the engine in place. Inspect existing installation identity, working tree, index, branch and upstream. Redact credentials.
+2. For a requested push, fetch the intended remote before editing. Fast-forward only when behind and safe. If branches diverged, the destination is ambiguous or unrelated local commits would be sent, pause that delivery with `CHECKPOINT / STOP`. Preserve other work, including staged changes.
+3. Capture the baseline, patch source and fixtures, inspect the diff, run `python3 "$SOURCE_ROOT/scripts/run_checks.py"` and retest the change. A local-only request ends after verification. An installer dry run can preview the payload of an uncommitted source. It does not activate or certify it.
+4. Commit only if the user requested a commit or push. Stage explicit in-scope files and inspect the staged diff. Do not stash, reset or include unrelated work. If a requested installation needs an unauthorized commit, finish local validation and preview, then identify the decision required.
+5. **Installation only when requested.** Resolve `INSTALL_ROOT` using the host and pass the same explicit target every time. Preview the exact clean revision, install and verify in that order. Use `--force` only to update an inspected existing dao-skill. Preserve the reported backup path outside all discovery directories. A failed check blocks dependent delivery.
 
-```txt
-resolve verified source -> source status -> source patch -> full source checks
--> commit intended clean source -> installer dry-run -> authorized staged install
--> installed-package checks -> authorized push -> remote SHA verification
+```bash
+python3 "$SOURCE_ROOT/scripts/install.py" --source "$SOURCE_ROOT" --target "$INSTALL_ROOT" --dry-run
+# Require Source: ... @ <commit> (clean) before activating.
+python3 "$SOURCE_ROOT/scripts/install.py" --source "$SOURCE_ROOT" --target "$INSTALL_ROOT"
+python3 "$SOURCE_ROOT/scripts/run_checks.py" --package "$INSTALL_ROOT"
+python3 "$INSTALL_ROOT/scripts/run_checks.py"
 ```
 
-`ENGINE_ROOT` is the real directory containing the active `SKILL.md`. `SOURCE_ROOT` is an explicit or verified dao-skill Git root. `INSTALL_ROOT` is the selected global installation target. Never infer `SOURCE_ROOT` from `ENGINE_ROOT` alone; an installed copy is not a maintenance checkout.
+6. **Push only when requested.** Push the intended branch without force. Verify the branch SHA against the exact committed source using `git ls-remote` or the hosting service. When installation was also requested, verify the same SHA in the clean installation receipt **before** pushing. A push without installation skips step 5 and compares remote with source only. A rejected push is a `CHECKPOINT / STOP`. Never claim a merge, release or marketplace listing on the strength of a branch push.
 
-An authorized push also authorizes the commit that carries exactly the in-scope changes. The installer must copy only the curated public payload, refuse a Git source with uncommitted or untracked changes unless `--allow-dirty` targets a disposable test location, write a path-free `.dao-install.json` receipt (source commit and per-file SHA-256) that `install.py --verify` and installed-mode `run_checks.py` check, validate staging before replacement, keep the previous installation outside `${CODEX_HOME}/skills/`, and restore it if activation fails.
+The installer stages a curated package. `--allow-dirty` is limited to disposable targets outside host discovery. A path-free `.dao-install.json` records the revision and file digests. Missing or inconsistent receipts fail verification. A matching receipt shows local consistency, not publisher identity. For rollback, preview `--restore-backup <recorded-path> --dry-run` with the original target. Restore only the requested backup. A pre-receipt backup gets a limited identity check and remains unverified.
 
 ## Runtime State
 

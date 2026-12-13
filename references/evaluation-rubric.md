@@ -44,11 +44,12 @@ Report both:
 
 Rules:
 
-- E0 cannot produce a publication verdict.
+- E0 gives orientation only. Skip all numeric fields and request the smallest missing artifact. Still flag a known Trust failure.
 - E1 may produce a numeric structural estimate, but cannot certify reliability, effectiveness, or benchmark quality.
 - E2 can support a publishable candidate verdict when the Trust Gate has no unresolved required item.
 - E3 or E4 is required for a verified publishable verdict.
-- A 95+ benchmark verdict requires E3 or E4; high-risk skills require E4 or an explicit human checkpoint.
+- For high-risk use, cap the verdict at candidate until E4 or an explicit human review. A 95+ benchmark verdict also requires a passing gate and E3 or E4.
+- Assign evidence to the claim it supports. An installer test can prove an installation behavior. It cannot establish that an agent routed a user prompt correctly. For mixed evidence use the weakest level on the required path for the overall verdict and state stronger component results separately.
 - 评分置信度 is confidence that the score predicts runtime behavior, so it follows the evidence level: E0-E1 低, E2 低 or 中, E3 中 or 高, E4 高. A verdict that is stable regardless of the missing evidence, such as a score far below 70, is stated as a separate sentence; it does not raise confidence.
 
 ## 1. Trust Gate
@@ -169,14 +170,24 @@ deployment verdict = numeric band constrained by Trust Gate and evidence level
 ```
 
 - Trust `FAIL` -> reject.
-- Required Trust item `UNKNOWN` -> assessment incomplete; no publishable verdict.
-- E0 -> orientation only.
+- E0 -> orientation only. No number.
+- Required Trust item `UNKNOWN` or all five items marked `N/A` -> assessment incomplete. No publishable verdict.
 - E1 -> structural estimate only, even when the number is high.
 - Score < 70 + Trust eligible + E2/E3/E4 -> 不可发布. This is a quality verdict; reserve 拒绝 for a Trust `FAIL`.
 - Score 70-84 + Trust eligible + E2/E3/E4 -> MVP（限定环境）.
 - Score >= 85 + Trust eligible + E2 -> publishable candidate, not verified publishable.
-- Score >= 85 + Trust PASS/justified CONDITIONAL + E3/E4 -> verified publishable.
+- Score >= 85 + Trust PASS/justified CONDITIONAL + E3/E4 -> verified publishable within the stated conditions, subject to the high-risk cap.
 - Score >= 95 + Trust PASS + E3/E4 -> benchmark candidate; high-risk use still needs an independent/human gate.
+
+### Recalculate a review
+
+Use `scripts/evaluation_check.py` from the trusted engine. Pass all five gate ratings and the eight integer scores in table order. Justify each `N/A` and name the operating limit for each `CONDITIONAL`. An unassessed required item stays `UNKNOWN`. For E0 omit `--scores`. For high-risk cases append `--high-risk`, adding `--human-reviewed` only after an actual human checkpoint.
+
+```bash
+python3 "$ENGINE_ROOT/scripts/evaluation_check.py" --level E1 --gates N/A CONDITIONAL N/A UNKNOWN PASS --scores 12 14 14 7 9 9 7 4
+```
+
+Expected result is `E1 | 76/100 | 评估不完整`. The command checks arithmetic, evidence caps and verdict precedence. It cannot verify the reviewer's claims. Exit zero means the calculation succeeded even if the verdict is 拒绝. See [the worked review](../examples/evaluate-existing-skill.md).
 
 ## 4. Production Readiness Supplement
 
@@ -196,11 +207,7 @@ These fields explain deployment readiness; they do not add bonus points.
 
 ```md
 ## 道.skill 评估
-总分：/100
-数值等级：不可发布 / MVP / 可发布候选 / 标杆候选
-最终判定：拒绝（Trust FAIL） / 评估不完整 / 结构估分 / 不可发布 / MVP（限定环境） / 可发布候选 / 已验证可发布 / 标杆候选
 评估模式：E0 / E1 / E2 / E3 / E4
-评分置信度：低 / 中 / 高
 
 ### Trust Gate
 权限范围：PASS / CONDITIONAL / FAIL / UNKNOWN / N/A；证据：
@@ -219,6 +226,11 @@ These fields explain deployment readiness; they do not add bonus points.
 组合与交接能力：/10；证据：
 证据与验证闭环：/10；证据：
 可进化性：/5；证据：
+
+总分：/100
+数值等级：不可发布 / MVP / 可发布候选 / 标杆候选
+评分置信度：低 / 中 / 高
+最终判定：仅定位 / 拒绝（Trust FAIL） / 评估不完整 / 结构估分 / 不可发布 / MVP（限定环境） / 可发布候选 / 已验证可发布 / 标杆候选
 
 ### 证据缺口与改进
 证据缺口：
@@ -247,4 +259,4 @@ P2：
 - Apply `N/A` only when the capability is genuinely outside the execution path.
 - For domain-specific skills, add a domain rubric after this general rubric; do not silently change the 100-point weights.
 - When two reviewers differ by more than 10 total points or 30% of a dimension, compare cited evidence before averaging.
-- Always name the three most important fixes. Do not inflate scores to be encouraging.
+- Prioritize observed defects. P0 blocks safe use or delivery, P1 breaks the core task or a required check, P2 improves clarity or convenience. Do not invent findings to fill a quota.
